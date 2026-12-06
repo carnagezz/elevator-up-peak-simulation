@@ -145,6 +145,5 @@ movements come from the simulation. The browser only draws what the model record
 
 ## Authors
 
-- NAME SURNAME
-- NAME SURNAME
-- NAME SURNAME
+- ZEYNEP ESMA ALIMCI
+- ŞEVKET BARAN AYDOĞDU
