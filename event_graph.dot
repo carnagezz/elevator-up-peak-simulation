@@ -1,0 +1,40 @@
+digraph EG {
+  graph [rankdir=LR, splines=true, nodesep=0.55, ranksep=0.9, fontname="Helvetica", bgcolor="white",
+         label="Event Graph — Project 20: Elevator service in an office tower (morning up-peak)\nEdge labels: time delay  |  (condition).  Dashed edge = cancelling edge.  c = car, f = floor, K = capacity, A_f = riders for floor f",
+         labelloc=t, fontsize=15, pad=0.3];
+  node  [shape=circle, style=filled, fillcolor="#eef4fc", color="#257de0", penwidth=1.6,
+         fontname="Helvetica", fontsize=11, fixedsize=true, width=1.45];
+  edge  [fontname="Helvetica", fontsize=10, color="#444444", arrowsize=0.8];
+
+  Run         [label="Run\n\nQ=N=0\nall cars idle\nB_c=0", fillcolor="#f2f2f2", color="#666666"];
+  Arrival     [label="Arrival\n\nQ++ , N++\ndraw floor"];
+  Phase       [label="Phase\nChange\n\nmean t_a:\n4 s → 20 s"];
+  StartLoad   [label="StartLoad(c)\n\nB_c=1\nLoading=c\ndoors open"];
+  Board       [label="Board(c)\n\nif Q>0, L_c<K:\nQ-- , L_c++"];
+  Depart      [label="Depart(c)\n\nLoading=none\nfix stop list"];
+  ArriveFloor [label="Arrive\nFloor(c,f)\n\ndoors open"];
+  Alight      [label="Alight(c,f)\n\nL_c-- , N--\nA_f--"];
+  ArriveLobby [label="Arrive\nLobby(c)\n\nif not reloading:\nB_c=0, park"];
+  End         [label="End\n\nstatistics", fillcolor="#f2f2f2", color="#666666"];
+
+  Run -> Arrival     [label="t_a ~ Exp(4 s)"];
+  Run -> Phase       [label="5400 s"];
+  Run -> End         [label="9000 s"];
+  Arrival:s -> Arrival:s [label="t_a\n(t + t_a < 9000)"];
+  Phase:s -> Arrival:n [label="t_a ~\nExp(20 s)"];
+  Phase:se -> Arrival:ne [style=dashed, xlabel="  cancel pending\n  Arrival", color="#888888", fontcolor="#666666"];
+  Arrival -> StartLoad [label="0\n(Idle ≠ ∅ and\nLoading = none)"];
+  StartLoad -> Board [label="2.5 s"];
+  Board -> Board     [label="1 s\n(a passenger boarded)"];
+  Board -> Depart    [label="2.5 s\n(nobody boarded:\nQ=0 or L_c=K)"];
+  Depart -> StartLoad [label="0\n(Q>0 and Idle ≠ ∅)\nnext car c'"];
+  Depart -> ArriveFloor [label="3·f₁ s"];
+  ArriveFloor -> Alight [label="2.5 + 1 s"];
+  Alight -> Alight   [label="1 s\n(A_f > 0)"];
+  Alight -> ArriveFloor [label="2.5 + 3(f'−f) s\n(A_f = 0, more stops)"];
+  Alight -> ArriveLobby [label="2.5 + 3·f s\n(A_f = 0, last stop)"];
+  ArriveLobby -> StartLoad [label="0\n(Q>0 and\nLoading = none)"];
+
+  {rank=same; Run; End;}
+  {rank=same; Arrival; Phase;}
+}

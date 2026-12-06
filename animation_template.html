@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Elevator Up-Peak — SimPy Animation</title>
+<style>
+  :root { --bg:#f7f7f5; --panel:#ffffff; --ink:#191919; --ink2:#666; --line:#e2e2e2; --accent:#257de0; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; }
+  header { padding:14px 22px 6px; }
+  h1 { font-size:19px; margin:0 0 2px; font-weight:650; }
+  .sub { color:var(--ink2); font-size:13px; }
+  .controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:8px 22px 10px; }
+  .controls select, .controls button { font:inherit; padding:6px 10px; border:1px solid #cfcfcf; border-radius:7px; background:#fff; cursor:pointer; }
+  .controls button.primary { background:var(--accent); color:#fff; border-color:var(--accent); min-width:86px; }
+  .controls input[type=range] { flex:1; min-width:220px; accent-color:var(--accent); }
+  .controls label { color:var(--ink2); font-size:13px; }
+  #wrap { padding:0 22px 20px; }
+  canvas { display:block; width:100%; max-width:1180px; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+  footer { color:var(--ink2); font-size:12px; padding:0 22px 18px; max-width:1180px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Elevator Service in an Office Tower — Morning Up-Peak</h1>
+  <div class="sub">SENG-331 · Project 20 · 2D animation replaying a SimPy event trace (lobby + 10 floors)</div>
+</header>
+<div class="controls">
+  <label for="scn">Scenario</label><select id="scn"></select>
+  <button id="play" class="primary">▶ Play</button>
+  <button id="restart">⟲ Restart</button>
+  <label for="speed">Speed</label>
+  <select id="speed">
+    <option value="1">1×</option><option value="5">5×</option><option value="10">10×</option>
+    <option value="20" selected>20×</option><option value="60">60×</option><option value="120">120×</option>
+  </select>
+  <input id="scrub" type="range" min="0" max="9000" step="1" value="0" aria-label="Simulation time">
+</div>
+<div id="wrap"><canvas id="cv" width="1180" height="720"></canvas></div>
+<footer>All motion comes from the simulation. Each car's position, door state and busy flag are linearly interpolated between
+the keyframes the SimPy model recorded at its events, and the boarding and alighting time of every passenger is taken from the model.
+Lobby dots are waiting passengers in FCFS order, coloured by destination floor.</footer>
+
+<script>
+const SCENARIOS = /*__SCENARIOS__*/[];
+
+const CAR_COLORS = ["#257de0", "#f47230", "#00b894", "#6a4ce2"];
+// one-hue sequential ramp for destination floors 1..10 (light -> dark)
+const FLOOR_RAMP = ["#a9cdf6","#8dbcf2","#70aaee","#5498e7","#3a86df","#2673d2","#1d63ba","#1653a0","#104486","#0b366d"];
+
+const cv = document.getElementById("cv"), ctx = cv.getContext("2d");
+const W = 1180, H = 720;
+const dpr = window.devicePixelRatio || 1;
+cv.width = W * dpr; cv.height = H * dpr; ctx.scale(dpr, dpr);
+
+const scnSel = document.getElementById("scn"), playBtn = document.getElementById("play"),
+      speedSel = document.getElementById("speed"), scrub = document.getElementById("scrub");
+SCENARIOS.forEach((s, i) => { const o = document.createElement("option"); o.value = i; o.textContent = s.label; scnSel.appendChild(o); });
+
+let S = null, t = 0, playing = false, lastWall = null, qSeries = null, kfIdx = [];
+
+function load(i) {
+  S = SCENARIOS[i]; t = 0; scrub.max = S.T; scrub.value = 0;
+  // total-queue step series Q(t) from passenger arrival / boarding times
+  const ev = [];
+  for (const p of S.pax) { ev.push([p[0], 1]); if (p[1] !== null) ev.push([p[1], -1]); }
+  ev.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  qSeries = [[0, 0]]; let q = 0, qmax = 0;
+  for (const [tt, d] of ev) { q += d; qmax = Math.max(qmax, q); qSeries.push([tt, q]); }
+  S.qmax = qmax;
+  kfIdx = S.cars.map(() => 0);
+  draw();
+}
+
+// ---- car state from recorded keyframes: [t, floor, doorOpen, busy]
+function carState(ci) {
+  const kf = S.cars[ci].kf;
+  let k = 0, lo = 0, hi = kf.length - 1;
+  while (lo <= hi) { const m = (lo + hi) >> 1; if (kf[m][0] <= t) { k = m; lo = m + 1; } else hi = m - 1; }
+  const a = kf[k], b = kf[k + 1];
+  let pos = a[1], status;
+  if (b && b[1] !== a[1]) {
+    const f = (t - a[0]) / (b[0] - a[0]);
+    pos = a[1] + (b[1] - a[1]) * Math.min(1, Math.max(0, f));
+    status = b[1] > a[1] ? `moving up → floor ${b[1]}` : "returning to lobby";
+  } else if (a[2] === 1) {
+    status = a[1] === 0 ? "loading at lobby" : `stopped at floor ${a[1]}`;
+  } else if (a[3] === 0) {
+    status = "parked (idle)";
+  } else {
+    status = "doors closing";
+  }
+  return { pos, door: (b && b[1] !== a[1]) ? 0 : a[2], busy: a[3], status };
+}
+
+function fmtClock(sec) {
+  const s = Math.floor(8 * 3600 + sec);
+  const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), ss = s % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(ss).padStart(2, "0")}`;
+}
+
+function rr(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect(x, y, w, h, r); }
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  const nC = S.cars.length, F = S.floors;
+  // geometry
+  const top = 34, levelH = 50, lobbyY = top + F * levelH;            // y of lobby row top
+  const yOf = f => top + (F - f) * levelH;                            // top y of level f
+  const shaftW = 62, shaftGap = 14, shaftX0 = 150;
+  const shaftX = c => shaftX0 + c * (shaftW + shaftGap);
+  const bldR = shaftX(nC - 1) + shaftW + 150;                         // right edge of building
+
+  // ---- passenger aggregates at time t
+  const waiting = S.zones.map(() => []);
+  const inCar = S.cars.map(() => 0);
+  const deliveredAt = new Array(F + 1).fill(0);
+  let arrived = 0, boardedN = 0, sumDelay = 0, doneN = 0, sumTis = 0, maxSoFar = 0;
+  for (const p of S.pax) {
+    const [ta, tb, td, dest, z, car] = p;
+    if (ta > t) continue;
+    arrived++;
+    if (tb === null || tb > t) { waiting[z].push(dest); continue; }
+    boardedN++; sumDelay += tb - ta;
+    if (td === null || td > t) inCar[car]++;
+    else { deliveredAt[dest]++; doneN++; sumTis += td - ta; }
+  }
+  for (const [tt, q] of qSeries) { if (tt > t) break; maxSoFar = Math.max(maxSoFar, q); }
+  const nWait = waiting.reduce((a, w) => a + w.length, 0);
+
+  // ---- building
+  ctx.fillStyle = "#fbfbfa"; rr(40, top - 10, bldR - 40, F * levelH + levelH + 20, 10); ctx.fill();
+  ctx.strokeStyle = "#d6d6d6"; ctx.lineWidth = 1; ctx.stroke();
+  for (let f = 0; f <= F; f++) {
+    const y = yOf(f);
+    ctx.strokeStyle = "#ececec"; ctx.beginPath(); ctx.moveTo(40, y + levelH); ctx.lineTo(bldR, y + levelH); ctx.stroke();
+    ctx.fillStyle = "#191919"; ctx.font = "600 13px system-ui"; ctx.textAlign = "left";
+    ctx.fillText(f === 0 ? "Lobby" : `Floor ${f}`, 54, y + levelH / 2 + 5);
+    if (f > 0) {
+      ctx.fillStyle = FLOOR_RAMP[f - 1]; rr(118, y + levelH / 2 - 5, 10, 10, 2); ctx.fill();
+      // delivered counter
+      const bx = shaftX(nC - 1) + shaftW + 16;
+      ctx.fillStyle = "#666"; ctx.font = "12px system-ui";
+      ctx.fillText(`${deliveredAt[f]} at work`, bx, y + levelH / 2 + 4);
+      const bw = Math.min(110, deliveredAt[f] / 2.2);
+      ctx.fillStyle = "#dfe9f7"; rr(bx, y + levelH / 2 + 9, 110, 5, 2); ctx.fill();
+      ctx.fillStyle = FLOOR_RAMP[f - 1]; rr(bx, y + levelH / 2 + 9, Math.max(2, bw), 5, 2); ctx.fill();
+    }
+  }
+  // shafts and cars
+  for (let c = 0; c < nC; c++) {
+    const x = shaftX(c);
+    ctx.fillStyle = "#f0f0ee"; ctx.fillRect(x, top, shaftW, (F + 1) * levelH);
+    ctx.fillStyle = "#666"; ctx.font = "11px system-ui"; ctx.textAlign = "center";
+    ctx.fillText(`Car ${c + 1}` + (S.cars[c].zone !== "ALL" ? ` · ${S.cars[c].zone}` : ""), x + shaftW / 2, top - 14);
+    const st = carState(c);
+    const y = yOf(st.pos) + 5, h = levelH - 10;
+    ctx.fillStyle = CAR_COLORS[c]; ctx.globalAlpha = st.busy ? 1 : 0.45;
+    rr(x + 4, y, shaftW - 8, h, 5); ctx.fill(); ctx.globalAlpha = 1;
+    // doors: closed = two panels meeting in the middle; open = panels pushed aside
+    const dw = (shaftW - 16) / 2, gap = st.door ? dw * 0.8 : 0;
+    ctx.fillStyle = "rgba(255,255,255,0.28)";
+    ctx.fillRect(x + 8, y + 4, dw - gap, h - 8);
+    ctx.fillRect(x + 8 + dw + gap, y + 4, dw - gap, h - 8);
+    ctx.fillStyle = "#ffffff"; ctx.font = "700 13px system-ui";
+    ctx.fillText(`${inCar[c]}/${S.capacity}`, x + shaftW / 2, y + h / 2 + 5);
+    ctx.textAlign = "left";
+  }
+
+  // ---- lobby crowd(s) under the building
+  const crowdTop = lobbyY + levelH + 26;
+  const zoneW = (bldR - 40) / S.zones.length;
+  S.zones.forEach((zn, zi) => {
+    const x0 = 40 + zi * zoneW;
+    ctx.fillStyle = "#191919"; ctx.font = "600 13px system-ui";
+    ctx.fillText(S.zones.length > 1 ? `${zn} queue (${zn === "LOW" ? "1–5" : "6–10"}): ${waiting[zi].length} waiting` :
+                 `Lobby queue: ${waiting[zi].length} waiting`, x0 + 4, crowdTop);
+    const cols = Math.floor((zoneW - 20) / 15), maxDots = cols * 5;
+    waiting[zi].slice(0, maxDots).forEach((dest, k) => {
+      const cx = x0 + 12 + (k % cols) * 15, cy = crowdTop + 16 + Math.floor(k / cols) * 15;
+      ctx.fillStyle = FLOOR_RAMP[dest - 1]; ctx.beginPath(); ctx.arc(cx, cy, 5.5, 0, 2 * Math.PI); ctx.fill();
+    });
+    if (waiting[zi].length > maxDots) {
+      ctx.fillStyle = "#666"; ctx.font = "12px system-ui";
+      ctx.fillText(`+${waiting[zi].length - maxDots} more`, x0 + 12, crowdTop + 16 + 5 * 15 + 4);
+    }
+  });
+
+  // ---- right panel
+  const px = bldR + 30, pw = W - px - 24;
+  ctx.fillStyle = "#191919"; ctx.font = "700 34px system-ui"; ctx.textAlign = "left";
+  ctx.fillText(fmtClock(t), px, top + 26);
+  const peak = t < S.peak;
+  ctx.font = "600 13px system-ui"; ctx.fillStyle = peak ? "#b54708" : "#1d63ba";
+  ctx.fillText(peak ? "UP-PEAK · mean inter-arrival 4 s" : "OFF-PEAK · mean inter-arrival 20 s", px, top + 48);
+  ctx.fillStyle = "#666"; ctx.font = "12px system-ui";
+  ctx.fillText(`Simulation time ${t.toFixed(0)} s / ${S.T} s`, px, top + 66);
+
+  const rows = [
+    ["Arrived", arrived], ["Waiting in lobby", nWait], ["Max crowd so far", maxSoFar],
+    ["Riding in cars", inCar.reduce((a, b) => a + b, 0)], ["Delivered", doneN],
+    ["Avg delay in lobby", boardedN ? (sumDelay / boardedN).toFixed(1) + " s" : "—"],
+    ["Avg time to destination", doneN ? (sumTis / doneN).toFixed(1) + " s" : "—"],
+  ];
+  let y = top + 98;
+  rows.forEach(([k, v]) => {
+    ctx.fillStyle = "#666"; ctx.font = "13px system-ui"; ctx.fillText(k, px, y);
+    ctx.fillStyle = "#191919"; ctx.font = "600 13px system-ui"; ctx.textAlign = "right";
+    ctx.fillText(String(v), px + pw, y); ctx.textAlign = "left";
+    ctx.strokeStyle = "#efefef"; ctx.beginPath(); ctx.moveTo(px, y + 8); ctx.lineTo(px + pw, y + 8); ctx.stroke();
+    y += 26;
+  });
+  y += 10;
+  ctx.fillStyle = "#191919"; ctx.font = "600 13px system-ui"; ctx.fillText("Cars", px, y); y += 20;
+  for (let c = 0; c < nC; c++) {
+    const st = carState(c);
+    ctx.fillStyle = CAR_COLORS[c]; rr(px, y - 10, 12, 12, 3); ctx.fill();
+    ctx.fillStyle = "#191919"; ctx.font = "13px system-ui";
+    ctx.fillText(`Car ${c + 1}: ${st.status}`, px + 20, y);
+    y += 22;
+  }
+
+  // ---- mini Q(t) chart
+  const cy0 = y + 22, ch = 120, cw = pw;
+  ctx.fillStyle = "#191919"; ctx.font = "600 13px system-ui"; ctx.fillText("Q(t): people waiting in the lobby", px, cy0 - 6);
+  const qm = Math.max(5, S.qmax);
+  ctx.fillStyle = "#f4f4f2"; ctx.fillRect(px, cy0, cw * S.peak / S.T, ch);
+  ctx.strokeStyle = "#d6d6d6"; ctx.strokeRect(px, cy0, cw, ch);
+  ctx.strokeStyle = "#257de0"; ctx.lineWidth = 1.2; ctx.beginPath();
+  let prevY = cy0 + ch;
+  ctx.moveTo(px, prevY);
+  for (const [tt, q] of qSeries) {
+    const xx = px + cw * tt / S.T, yy = cy0 + ch - ch * q / qm;
+    ctx.lineTo(xx, prevY); ctx.lineTo(xx, yy); prevY = yy;
+  }
+  ctx.lineTo(px + cw, prevY); ctx.stroke(); ctx.lineWidth = 1;
+  const cx = px + cw * t / S.T;
+  ctx.strokeStyle = "#191919"; ctx.beginPath(); ctx.moveTo(cx, cy0 - 2); ctx.lineTo(cx, cy0 + ch + 2); ctx.stroke();
+  ctx.fillStyle = "#666"; ctx.font = "11px system-ui";
+  ctx.fillText("08:00", px, cy0 + ch + 14); ctx.textAlign = "right"; ctx.fillText("10:30", px + cw, cy0 + ch + 14);
+  ctx.fillText(`max ${S.qmax}`, px + cw - 4, cy0 + 12); ctx.textAlign = "left";
+  ctx.fillText("shaded = up-peak", px + 4, cy0 + 12);
+}
+
+function frame(now) {
+  if (playing) {
+    if (lastWall !== null) t = Math.min(S.T, t + (now - lastWall) / 1000 * Number(speedSel.value));
+    lastWall = now;
+    if (t >= S.T) { playing = false; playBtn.textContent = "▶ Play"; }
+    scrub.value = t; draw();
+  }
+  requestAnimationFrame(frame);
+}
+playBtn.onclick = () => { if (t >= S.T) t = 0; playing = !playing; lastWall = null; playBtn.textContent = playing ? "❚❚ Pause" : "▶ Play"; };
+document.getElementById("restart").onclick = () => { t = 0; scrub.value = 0; lastWall = null; draw(); };
+scrub.oninput = () => { t = Number(scrub.value); lastWall = null; draw(); };
+scnSel.onchange = () => { load(Number(scnSel.value)); };
+load(0);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
